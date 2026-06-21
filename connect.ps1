@@ -1,6 +1,6 @@
 # NodeHost Connect — Windows install script
-# Run via: irm https://YOUR_HOST/connect.ps1 | iex
-# Or with key: $env:NODEHOST_KEY="YOUR_KEY"; irm https://YOUR_HOST/connect.ps1 | iex
+# Run via: irm https://raw.githubusercontent.com/simonikirilov/nodehost-agent/main/connect.ps1 | iex
+# Or with key: $env:NODEHOST_KEY="YOUR_KEY"; irm https://raw.githubusercontent.com/simonikirilov/nodehost-agent/main/connect.ps1 | iex
 #
 # This script:
 #   1. Checks for Node.js (installs if missing, via winget)
@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 # ─── Config ───────────────────────────────────────────────
 # Where the agent file lives (raw URL). Update to your GitHub raw URL.
-$AGENT_URL = "https://raw.githubusercontent.com/YOUR_GITHUB/nodehost-agent/main/nodehost-agent.js"
+$AGENT_URL = "https://raw.githubusercontent.com/simonikirilov/nodehost-agent/main/nodehost-agent.js"
 $INSTALL_DIR = "$env:USERPROFILE\.nodehost"
 
 # Key can come from argument or environment variable
