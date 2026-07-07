@@ -26,7 +26,7 @@ const { execSync } = require('child_process');
 // ── CONFIG ──────────────────────────────────────────────
 const API_URL = process.env.NODEHOST_API || 'https://nodehost-backend-production.up.railway.app';
 const USER_KEY = process.argv[2] || process.env.NODEHOST_KEY || null;
-const INTERVAL = 60 * 1000; // heartbeat every 60s
+const INTERVAL = 20 * 1000; // heartbeat every 20s — near-live monitoring
 
 // Minimum requirements
 const MIN_VRAM_GB = 10;
