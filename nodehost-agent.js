@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NodeHost Agent v2.3
+ * NodeHost Agent v2.4
  * ───────────────────
  * One job: connect this machine to NodeHost.
  *
@@ -64,7 +64,7 @@ function err(msg) { console.log(`${c.red}✗${c.reset} ${msg}`); }
 function info(msg) { console.log(`${c.cyan}•${c.reset} ${msg}`); }
 function banner() {
   console.log('');
-  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.3${c.reset}`);
+  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.4${c.reset}`);
   console.log(`${c.dim}  ─────────────────────────${c.reset}`);
   console.log('');
 }
@@ -203,7 +203,7 @@ async function registerNode(gpu, sys) {
     ram_gb: sys.ram_gb,
     cpu_cores: sys.cpu_cores,
     os: sys.os,
-    agent_version: '2.3'
+    agent_version: '2.4'
   };
   const res = await apiPost('/nodes', payload);
   if (res.status === 200 && res.body.node) {
@@ -212,7 +212,7 @@ async function registerNode(gpu, sys) {
   throw new Error(res.body.error || `Registration failed (status ${res.status})`);
 }
 
-// ── THROTTLE CONTROL (v2.3: power limit OR clock cap) ───
+// ── THROTTLE CONTROL (v2.4: power limit OR clock cap) ───
 // Desktops usually allow power limits. Laptops usually lock them
 // but allow clock caps — same cooling effect, honest fallback chain:
 //   1. power limit (nvidia-smi -pl)      — preferred
@@ -315,6 +315,27 @@ async function execCommand(cmd) {
         if (!state.manualHold) applyThrottle(1);
         break;
       }
+      case 'deploy_workload': {
+        // Container image whitelist — the agent refuses anything else,
+        // no matter what the server says. Grows only with security review.
+        const IMAGES = ['ollama/ollama'];
+        const img  = cmd.params?.image;
+        const name = String(cmd.params?.name||'').replace(/[^a-zA-Z0-9_.-]/g,'');
+        const port = parseInt(cmd.params?.port) || 11434;
+        if (!IMAGES.includes(img)) { detail = `image not in agent whitelist (${IMAGES.join(',')})`; break; }
+        if (!name) { detail = 'missing container name'; break; }
+        smiTry(`docker rm -f ${name}`); // clean slate if leftover exists
+        ok = smiTry(`docker run -d --gpus all --restart unless-stopped -p ${port}:${port} --name ${name} ${img}`);
+        detail = ok ? `container ${name} deployed (${img}, port ${port})` : 'docker run failed — is Docker installed?';
+        break;
+      }
+      case 'stop_workload': {
+        const name = String(cmd.params?.name||'').replace(/[^a-zA-Z0-9_.-]/g,'');
+        if (!name) { detail = 'missing container name'; break; }
+        ok = smiTry(`docker rm -f ${name}`);
+        detail = ok ? `container ${name} stopped & removed` : 'container not found (already gone?)';
+        break;
+      }
       default: detail = 'unknown command (not in whitelist)';
     }
   } catch (e) { detail = e.message; }
@@ -383,7 +404,7 @@ async function heartbeat() {
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.3',
+    agent_ver: '2.4',
     thermal_state: { mode: state.mode, frac: state.frac, pl_default: state.plDefault, manual_hold: state.manualHold }
   }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
 
@@ -442,7 +463,7 @@ async function main() {
       gpu_model: gpu.found ? gpu.gpus[0].model : (gpu.detected || 'Unsupported'),
       gpu_vram_gb: gpu.found ? Math.max(...gpu.gpus.map(g=>g.vram_gb)) : 0,
       ram_gb: sys.ram_gb, cpu_cores: sys.cpu_cores, os: sys.os,
-      agent_version: '2.3'
+      agent_version: '2.4'
     }).catch(()=>{});
     process.exit(1);
   }
