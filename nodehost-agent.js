@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NodeHost Agent v2.2
+ * NodeHost Agent v2.3
  * ───────────────────
  * One job: connect this machine to NodeHost.
  *
@@ -43,14 +43,13 @@ const GUARD_START  = parseInt(process.env.NH_GUARD_START)  || 80;
 const GUARD_CLEAR  = parseInt(process.env.NH_GUARD_CLEAR)  || 70;
 const TEMP_PAUSE   = parseInt(process.env.NH_TEMP_PAUSE)   || 88;
 const TEMP_RESUME  = parseInt(process.env.NH_TEMP_RESUME)  || 74;
-const STEP_WATTS   = 15;    // throttle step size
-const MIN_PL_FRAC  = 0.6;   // never go below 60% of default power
+const MIN_FRAC     = 0.55;  // throttle floor: never below 55% speed
 
 const CONFIG_DIR = path.join(os.homedir(), '.nodehost');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 
 let state = { node_id: null, paused: false, lastTemp: 0,
-  plDefault: null, plCurrent: null, plSupported: null, plWarned: false,
+  mode: 'pause-only', frac: 1, plDefault: null, plCurrent: null, clockMax: null,
   hotStreak: 0, coolStreak: 0, manualHold: false };
 
 // ── PRETTY LOGGING ──────────────────────────────────────
@@ -65,7 +64,7 @@ function err(msg) { console.log(`${c.red}✗${c.reset} ${msg}`); }
 function info(msg) { console.log(`${c.cyan}•${c.reset} ${msg}`); }
 function banner() {
   console.log('');
-  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.2${c.reset}`);
+  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.3${c.reset}`);
   console.log(`${c.dim}  ─────────────────────────${c.reset}`);
   console.log('');
 }
@@ -204,7 +203,7 @@ async function registerNode(gpu, sys) {
     ram_gb: sys.ram_gb,
     cpu_cores: sys.cpu_cores,
     os: sys.os,
-    agent_version: '2.2'
+    agent_version: '2.3'
   };
   const res = await apiPost('/nodes', payload);
   if (res.status === 200 && res.body.node) {
@@ -213,30 +212,71 @@ async function registerNode(gpu, sys) {
   throw new Error(res.body.error || `Registration failed (status ${res.status})`);
 }
 
-// ── POWER LIMIT CONTROL ─────────────────────────────────
-function readPowerLimits() {
+// ── THROTTLE CONTROL (v2.3: power limit OR clock cap) ───
+// Desktops usually allow power limits. Laptops usually lock them
+// but allow clock caps — same cooling effect, honest fallback chain:
+//   1. power limit (nvidia-smi -pl)      — preferred
+//   2. clock cap  (nvidia-smi -lgc/-rgc) — laptop-compatible
+//   3. pause-only                        — last resort
+function smiTry(cmd) {
+  for (const full of [cmd, 'sudo -n ' + cmd]) {
+    try { execSync(full, { encoding: 'utf8', timeout: 10000, stdio: 'pipe' }); return true; }
+    catch { /* next */ }
+  }
+  return false;
+}
+function smiQuery(fields) {
   try {
-    const raw = execSync(
-      'nvidia-smi --query-gpu=power.default_limit,power.limit --format=csv,noheader,nounits',
-      { encoding: 'utf8', timeout: 8000 }
-    ).trim().split('\n')[0];
-    const [def, cur] = raw.split(',').map(s => parseFloat(s.trim()));
-    if (isNaN(def) || isNaN(cur)) return null;   // some laptops lock PL — honest fallback
-    return { def: Math.round(def), cur: Math.round(cur) };
+    return execSync(`nvidia-smi --query-gpu=${fields} --format=csv,noheader,nounits`,
+      { encoding: 'utf8', timeout: 8000 }).trim().split('\n')[0].split(',').map(s => s.trim());
   } catch { return null; }
 }
 
-function setPowerLimit(watts) {
-  const w = Math.round(watts);
-  const attempts = [`nvidia-smi -pl ${w}`, `sudo -n nvidia-smi -pl ${w}`];
-  for (const cmd of attempts) {
-    try {
-      execSync(cmd, { encoding: 'utf8', timeout: 10000, stdio: 'pipe' });
-      state.plCurrent = w;
-      return true;
-    } catch { /* try next */ }
+function initThrottleControl() {
+  // Power envelope (default may be readable even when current is N/A)
+  const p = smiQuery('power.default_limit,power.limit');
+  if (p) {
+    const def = parseFloat(p[0]);
+    if (!isNaN(def)) state.plDefault = Math.round(def);
+    const cur = parseFloat(p[1]);
+    state.plCurrent = !isNaN(cur) ? Math.round(cur) : state.plDefault;
   }
-  return false;
+  // Max graphics clock (for clock-cap mode)
+  const cl = smiQuery('clocks.max.graphics');
+  if (cl) { const m = parseInt(cl[0]); if (!isNaN(m)) state.clockMax = m; }
+
+  // Probe 1: power limit
+  if (state.plDefault && smiTry(`nvidia-smi -pl ${state.plDefault}`)) {
+    state.mode = 'power';
+    info(`Thermal Guardian armed — POWER mode (${state.plDefault}W default, floor ${Math.round(state.plDefault * MIN_FRAC)}W)`);
+    return;
+  }
+  // Probe 2: clock cap (lock to max = no-op, then release)
+  if (state.clockMax && smiTry(`nvidia-smi -lgc 210,${state.clockMax}`)) {
+    smiTry('nvidia-smi -rgc');
+    state.mode = 'clock';
+    info(`Thermal Guardian armed — CLOCK mode (max ${state.clockMax}MHz, floor ${Math.round(state.clockMax * MIN_FRAC)}MHz)`);
+    return;
+  }
+  state.mode = 'pause-only';
+  info(`${c.yellow}Power AND clock control locked by firmware — Guardian is pause-only on this machine.${c.reset}`);
+}
+
+// frac: 1.0 = full speed … MIN_FRAC = floor. Returns honest detail string or null.
+function applyThrottle(frac) {
+  frac = Math.max(MIN_FRAC, Math.min(1, frac));
+  if (state.mode === 'power') {
+    const w = Math.round(state.plDefault * frac);
+    if (smiTry(`nvidia-smi -pl ${w}`)) { state.frac = frac; state.plCurrent = w; return `power limit ${w}W (${Math.round(frac*100)}%)`; }
+    return null;
+  }
+  if (state.mode === 'clock') {
+    if (frac >= 0.999) { if (smiTry('nvidia-smi -rgc')) { state.frac = 1; return 'clocks unlocked (full speed)'; } return null; }
+    const mhz = Math.round(state.clockMax * frac);
+    if (smiTry(`nvidia-smi -lgc 210,${mhz}`)) { state.frac = frac; return `clock cap ${mhz}MHz (${Math.round(frac*100)}%)`; }
+    return null;
+  }
+  return null;
 }
 
 function reportEvent(event, data) {
@@ -246,33 +286,33 @@ function reportEvent(event, data) {
 // Whitelisted remote commands — nothing else ever executes.
 async function execCommand(cmd) {
   let ok = false, detail = '';
-  const minPL = state.plDefault ? Math.round(state.plDefault * MIN_PL_FRAC) : null;
   try {
     switch (cmd.command) {
       case 'power_limit': {
-        let w = parseInt(cmd.params?.watts);
+        const w = parseInt(cmd.params?.watts);
         if (!w) { detail = 'missing watts'; break; }
-        if (state.plDefault) w = Math.max(minPL, Math.min(w, state.plDefault));
-        ok = setPowerLimit(w);
-        detail = ok ? `power limit set to ${w}W` : 'nvidia-smi -pl not supported on this machine';
-        if (ok) state.manualHold = true;   // admin set it — guardian won't auto-raise
+        if (state.mode === 'pause-only') { detail = 'this machine locks both power and clocks — use pause instead'; break; }
+        const frac = state.plDefault ? w / state.plDefault : 0.8;
+        const r = applyThrottle(frac);
+        ok = !!r;
+        detail = ok ? `throttled via ${r}` : 'throttle command failed';
+        if (ok) state.manualHold = true;
         break;
       }
       case 'restore_power': {
-        if (!state.plDefault) { detail = 'no default PL known'; break; }
-        ok = setPowerLimit(state.plDefault);
-        detail = ok ? `restored to ${state.plDefault}W` : 'restore failed';
+        const r = applyThrottle(1);
+        ok = !!r; detail = ok ? `restored: ${r}` : 'restore failed';
         if (ok) { state.manualHold = false; state.hotStreak = 0; state.coolStreak = 0; }
         break;
       }
       case 'pause': {
         state.paused = true; ok = true; detail = 'paused by admin';
-        if (minPL) setPowerLimit(minPL);
+        applyThrottle(MIN_FRAC);
         break;
       }
       case 'resume': {
         state.paused = false; ok = true; detail = 'resumed by admin';
-        if (state.plDefault && !state.manualHold) setPowerLimit(state.plDefault);
+        if (!state.manualHold) applyThrottle(1);
         break;
       }
       default: detail = 'unknown command (not in whitelist)';
@@ -286,48 +326,43 @@ async function execCommand(cmd) {
 
 // ── THERMAL GUARDIAN (runs every heartbeat) ─────────────
 async function thermalGuardian(temp) {
-  // Emergency pause — last line of defense
+  // Emergency pause — last line of defense (works in every mode)
   if (temp >= TEMP_PAUSE && !state.paused) {
     state.paused = true;
-    if (state.plDefault) setPowerLimit(Math.round(state.plDefault * MIN_PL_FRAC));
-    info(`${c.red}EMERGENCY ${temp}°C — pausing + minimum power${c.reset}`);
-    await reportEvent('thermal_pause', { temp, pl: state.plCurrent });
+    applyThrottle(MIN_FRAC);
+    info(`${c.red}EMERGENCY ${temp}°C — pausing + minimum speed${c.reset}`);
+    await reportEvent('thermal_pause', { temp, mode: state.mode });
     return;
   }
   if (state.paused && temp <= TEMP_RESUME) {
     state.paused = false;
-    if (state.plDefault && !state.manualHold) setPowerLimit(state.plDefault);
+    if (!state.manualHold) applyThrottle(1);
     info(`${c.green}Cooled to ${temp}°C — resuming${c.reset}`);
-    await reportEvent('thermal_resume', { temp, pl: state.plCurrent });
+    await reportEvent('thermal_resume', { temp, mode: state.mode });
   }
 
-  // Graduated guardian needs working power control
-  if (state.plSupported === false || !state.plDefault) return;
-  const minPL = Math.round(state.plDefault * MIN_PL_FRAC);
+  if (state.mode === 'pause-only') return;
 
   state.hotStreak  = temp >= GUARD_START ? state.hotStreak + 1 : 0;
   state.coolStreak = temp <= GUARD_CLEAR ? state.coolStreak + 1 : 0;
 
-  // Hot for 60s (3 beats) → step power DOWN
-  if (state.hotStreak >= 3 && state.plCurrent > minPL) {
-    const target = Math.max(minPL, state.plCurrent - STEP_WATTS);
-    if (setPowerLimit(target)) {
+  // Hot for 60s (3 beats) → step DOWN ~13%
+  if (state.hotStreak >= 3 && state.frac > MIN_FRAC + 0.01) {
+    const r = applyThrottle(state.frac - 0.13);
+    if (r) {
       state.hotStreak = 0;
-      info(`${c.yellow}Guardian: ${temp}°C sustained — power ${target + STEP_WATTS}W → ${target}W${c.reset}`);
-      await reportEvent('thermal_throttle', { temp, pl: target, pl_default: state.plDefault });
-    } else if (!state.plWarned) {
-      state.plWarned = true; state.plSupported = false;
-      await reportEvent('thermal_pl_unsupported', { temp });
+      info(`${c.yellow}Guardian: ${temp}°C sustained — ${r}${c.reset}`);
+      await reportEvent('thermal_throttle', { temp, detail: r, mode: state.mode });
     }
   }
 
-  // Cool for 5min (15 beats) → step power back UP (unless admin holds it)
-  if (!state.manualHold && state.coolStreak >= 15 && state.plCurrent < state.plDefault) {
-    const target = Math.min(state.plDefault, state.plCurrent + STEP_WATTS);
-    if (setPowerLimit(target)) {
+  // Cool for 5min (15 beats) → step back UP (unless admin holds)
+  if (!state.manualHold && state.coolStreak >= 15 && state.frac < 0.99) {
+    const r = applyThrottle(state.frac + 0.13);
+    if (r) {
       state.coolStreak = 0;
-      info(`${c.green}Guardian: cool ${temp}°C — power restored to ${target}W${c.reset}`);
-      await reportEvent('thermal_restore', { temp, pl: target, pl_default: state.plDefault });
+      info(`${c.green}Guardian: cool ${temp}°C — ${r}${c.reset}`);
+      await reportEvent('thermal_restore', { temp, detail: r, mode: state.mode });
     }
   }
 }
@@ -348,15 +383,15 @@ async function heartbeat() {
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.2',
-    thermal_state: { pl: state.plCurrent, pl_default: state.plDefault, manual_hold: state.manualHold }
+    agent_ver: '2.3',
+    thermal_state: { mode: state.mode, frac: state.frac, pl_default: state.plDefault, manual_hold: state.manualHold }
   }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
 
   // A command may ride back on the heartbeat
   if (res && res.body && res.body.command) await execCommand(res.body.command);
 
   const dot = status === 'active' ? c.green + '●' : c.yellow + '●';
-  const plTxt = state.plCurrent ? ` ${c.dim}│${c.reset} ${state.plCurrent}W` : '';
+  const plTxt = state.mode !== 'pause-only' ? ` ${c.dim}│${c.reset} ${Math.round(state.frac*100)}%${state.mode==='clock'?'clk':'pwr'}` : '';
   process.stdout.write(`\r${dot}${c.reset} ${status.toUpperCase().padEnd(7)} ${c.dim}│${c.reset} GPU ${best.util}% ${c.dim}│${c.reset} ${temp}°C${plTxt} ${c.dim}│ ${new Date().toLocaleTimeString()}${c.reset}   `);
 }
 
@@ -407,7 +442,7 @@ async function main() {
       gpu_model: gpu.found ? gpu.gpus[0].model : (gpu.detected || 'Unsupported'),
       gpu_vram_gb: gpu.found ? Math.max(...gpu.gpus.map(g=>g.vram_gb)) : 0,
       ram_gb: sys.ram_gb, cpu_cores: sys.cpu_cores, os: sys.os,
-      agent_version: '2.2'
+      agent_version: '2.3'
     }).catch(()=>{});
     process.exit(1);
   }
@@ -415,15 +450,8 @@ async function main() {
   ok(`${c.bold}Your machine qualifies!${c.reset}`);
   log('');
 
-  // Thermal Guardian: learn this GPU's power envelope
-  const pl = readPowerLimits();
-  if (pl) {
-    state.plDefault = pl.def; state.plCurrent = pl.cur; state.plSupported = true;
-    info(`Thermal Guardian armed — power envelope ${pl.cur}W / default ${pl.def}W (floor ${Math.round(pl.def * MIN_PL_FRAC)}W)`);
-  } else {
-    state.plSupported = false;
-    info(`${c.yellow}Power-limit control not available on this GPU — Guardian falls back to pause-only protection.${c.reset}`);
-  }
+  // Thermal Guardian: detect which control this machine allows
+  initThrottleControl();
   log('');
 
   // 4. Register (or reuse existing node)
