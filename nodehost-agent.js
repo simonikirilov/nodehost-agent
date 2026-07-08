@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NodeHost Agent v2.0
+ * NodeHost Agent v2.2
  * ───────────────────
  * One job: connect this machine to NodeHost.
  *
@@ -32,15 +32,26 @@ const INTERVAL = 20 * 1000; // heartbeat every 20s — near-live monitoring
 const MIN_VRAM_GB = 10;
 const REQUIRED_VENDOR = 'NVIDIA';
 
-// Thermal protection
-const TEMP_THROTTLE = 83;
-const TEMP_PAUSE = 88;
-const TEMP_RESUME = 75;
+// ── THERMAL GUARDIAN ─────────────────────────────────────
+// Philosophy: machines that run cool live long. We protect the
+// host's hardware even if it costs a few % of earnings.
+//   <=75°C  green zone  — full speed
+//    80°C+  sustained (60s) -> step power limit DOWN until cool
+//   <=70°C  sustained (5min) -> step power back UP toward default
+//    88°C   emergency — pause + minimum power (should never happen)
+const GUARD_START  = parseInt(process.env.NH_GUARD_START)  || 80;
+const GUARD_CLEAR  = parseInt(process.env.NH_GUARD_CLEAR)  || 70;
+const TEMP_PAUSE   = parseInt(process.env.NH_TEMP_PAUSE)   || 88;
+const TEMP_RESUME  = parseInt(process.env.NH_TEMP_RESUME)  || 74;
+const STEP_WATTS   = 15;    // throttle step size
+const MIN_PL_FRAC  = 0.6;   // never go below 60% of default power
 
 const CONFIG_DIR = path.join(os.homedir(), '.nodehost');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 
-let state = { node_id: null, paused: false, throttled: false, lastTemp: 0 };
+let state = { node_id: null, paused: false, lastTemp: 0,
+  plDefault: null, plCurrent: null, plSupported: null, plWarned: false,
+  hotStreak: 0, coolStreak: 0, manualHold: false };
 
 // ── PRETTY LOGGING ──────────────────────────────────────
 const c = {
@@ -54,7 +65,7 @@ function err(msg) { console.log(`${c.red}✗${c.reset} ${msg}`); }
 function info(msg) { console.log(`${c.cyan}•${c.reset} ${msg}`); }
 function banner() {
   console.log('');
-  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.0${c.reset}`);
+  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.2${c.reset}`);
   console.log(`${c.dim}  ─────────────────────────${c.reset}`);
   console.log('');
 }
@@ -193,13 +204,132 @@ async function registerNode(gpu, sys) {
     ram_gb: sys.ram_gb,
     cpu_cores: sys.cpu_cores,
     os: sys.os,
-    agent_version: '2.0'
+    agent_version: '2.2'
   };
   const res = await apiPost('/nodes', payload);
   if (res.status === 200 && res.body.node) {
     return res.body.node;
   }
   throw new Error(res.body.error || `Registration failed (status ${res.status})`);
+}
+
+// ── POWER LIMIT CONTROL ─────────────────────────────────
+function readPowerLimits() {
+  try {
+    const raw = execSync(
+      'nvidia-smi --query-gpu=power.default_limit,power.limit --format=csv,noheader,nounits',
+      { encoding: 'utf8', timeout: 8000 }
+    ).trim().split('\n')[0];
+    const [def, cur] = raw.split(',').map(s => parseFloat(s.trim()));
+    if (isNaN(def) || isNaN(cur)) return null;   // some laptops lock PL — honest fallback
+    return { def: Math.round(def), cur: Math.round(cur) };
+  } catch { return null; }
+}
+
+function setPowerLimit(watts) {
+  const w = Math.round(watts);
+  const attempts = [`nvidia-smi -pl ${w}`, `sudo -n nvidia-smi -pl ${w}`];
+  for (const cmd of attempts) {
+    try {
+      execSync(cmd, { encoding: 'utf8', timeout: 10000, stdio: 'pipe' });
+      state.plCurrent = w;
+      return true;
+    } catch { /* try next */ }
+  }
+  return false;
+}
+
+function reportEvent(event, data) {
+  return apiPost('/agent/event', { node_id: state.node_id, event, data }).catch(() => {});
+}
+
+// Whitelisted remote commands — nothing else ever executes.
+async function execCommand(cmd) {
+  let ok = false, detail = '';
+  const minPL = state.plDefault ? Math.round(state.plDefault * MIN_PL_FRAC) : null;
+  try {
+    switch (cmd.command) {
+      case 'power_limit': {
+        let w = parseInt(cmd.params?.watts);
+        if (!w) { detail = 'missing watts'; break; }
+        if (state.plDefault) w = Math.max(minPL, Math.min(w, state.plDefault));
+        ok = setPowerLimit(w);
+        detail = ok ? `power limit set to ${w}W` : 'nvidia-smi -pl not supported on this machine';
+        if (ok) state.manualHold = true;   // admin set it — guardian won't auto-raise
+        break;
+      }
+      case 'restore_power': {
+        if (!state.plDefault) { detail = 'no default PL known'; break; }
+        ok = setPowerLimit(state.plDefault);
+        detail = ok ? `restored to ${state.plDefault}W` : 'restore failed';
+        if (ok) { state.manualHold = false; state.hotStreak = 0; state.coolStreak = 0; }
+        break;
+      }
+      case 'pause': {
+        state.paused = true; ok = true; detail = 'paused by admin';
+        if (minPL) setPowerLimit(minPL);
+        break;
+      }
+      case 'resume': {
+        state.paused = false; ok = true; detail = 'resumed by admin';
+        if (state.plDefault && !state.manualHold) setPowerLimit(state.plDefault);
+        break;
+      }
+      default: detail = 'unknown command (not in whitelist)';
+    }
+  } catch (e) { detail = e.message; }
+  info(`${c.cyan}Remote command:${c.reset} ${cmd.command} → ${ok ? 'done' : 'FAILED'} (${detail})`);
+  await apiPost('/agent/command_result', {
+    command_id: cmd.id, node_id: state.node_id, ok, detail
+  }).catch(() => {});
+}
+
+// ── THERMAL GUARDIAN (runs every heartbeat) ─────────────
+async function thermalGuardian(temp) {
+  // Emergency pause — last line of defense
+  if (temp >= TEMP_PAUSE && !state.paused) {
+    state.paused = true;
+    if (state.plDefault) setPowerLimit(Math.round(state.plDefault * MIN_PL_FRAC));
+    info(`${c.red}EMERGENCY ${temp}°C — pausing + minimum power${c.reset}`);
+    await reportEvent('thermal_pause', { temp, pl: state.plCurrent });
+    return;
+  }
+  if (state.paused && temp <= TEMP_RESUME) {
+    state.paused = false;
+    if (state.plDefault && !state.manualHold) setPowerLimit(state.plDefault);
+    info(`${c.green}Cooled to ${temp}°C — resuming${c.reset}`);
+    await reportEvent('thermal_resume', { temp, pl: state.plCurrent });
+  }
+
+  // Graduated guardian needs working power control
+  if (state.plSupported === false || !state.plDefault) return;
+  const minPL = Math.round(state.plDefault * MIN_PL_FRAC);
+
+  state.hotStreak  = temp >= GUARD_START ? state.hotStreak + 1 : 0;
+  state.coolStreak = temp <= GUARD_CLEAR ? state.coolStreak + 1 : 0;
+
+  // Hot for 60s (3 beats) → step power DOWN
+  if (state.hotStreak >= 3 && state.plCurrent > minPL) {
+    const target = Math.max(minPL, state.plCurrent - STEP_WATTS);
+    if (setPowerLimit(target)) {
+      state.hotStreak = 0;
+      info(`${c.yellow}Guardian: ${temp}°C sustained — power ${target + STEP_WATTS}W → ${target}W${c.reset}`);
+      await reportEvent('thermal_throttle', { temp, pl: target, pl_default: state.plDefault });
+    } else if (!state.plWarned) {
+      state.plWarned = true; state.plSupported = false;
+      await reportEvent('thermal_pl_unsupported', { temp });
+    }
+  }
+
+  // Cool for 5min (15 beats) → step power back UP (unless admin holds it)
+  if (!state.manualHold && state.coolStreak >= 15 && state.plCurrent < state.plDefault) {
+    const target = Math.min(state.plDefault, state.plCurrent + STEP_WATTS);
+    if (setPowerLimit(target)) {
+      state.coolStreak = 0;
+      info(`${c.green}Guardian: cool ${temp}°C — power restored to ${target}W${c.reset}`);
+      await reportEvent('thermal_restore', { temp, pl: target, pl_default: state.plDefault });
+    }
+  }
 }
 
 // ── HEARTBEAT ───────────────────────────────────────────
@@ -210,30 +340,24 @@ async function heartbeat() {
   const temp = best.temp;
   state.lastTemp = temp;
 
-  // Thermal protection
-  let status = 'active';
-  if (temp >= TEMP_PAUSE && !state.paused) {
-    state.paused = true;
-    status = 'paused';
-    info(`${c.red}Temperature ${temp}°C — pausing to protect your GPU${c.reset}`);
-    await apiPost('/agent/event', { node_id: state.node_id, event: 'thermal_pause', data: { temp } }).catch(()=>{});
-  } else if (state.paused && temp <= TEMP_RESUME) {
-    state.paused = false;
-    info(`${c.green}Cooled to ${temp}°C — resuming${c.reset}`);
-    await apiPost('/agent/event', { node_id: state.node_id, event: 'thermal_resume', data: { temp } }).catch(()=>{});
-  }
-  if (state.paused) status = 'paused';
+  await thermalGuardian(temp);
+  const status = state.paused ? 'paused' : 'active';
 
-  await apiPost('/heartbeat', {
+  const res = await apiPost('/heartbeat', {
     node_id: state.node_id,
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.0'
-  }).catch(e => err('Heartbeat failed: ' + e.message));
+    agent_ver: '2.2',
+    thermal_state: { pl: state.plCurrent, pl_default: state.plDefault, manual_hold: state.manualHold }
+  }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
+
+  // A command may ride back on the heartbeat
+  if (res && res.body && res.body.command) await execCommand(res.body.command);
 
   const dot = status === 'active' ? c.green + '●' : c.yellow + '●';
-  process.stdout.write(`\r${dot}${c.reset} ${status.toUpperCase().padEnd(7)} ${c.dim}│${c.reset} GPU ${best.util}% ${c.dim}│${c.reset} ${temp}°C ${c.dim}│ ${new Date().toLocaleTimeString()}${c.reset}   `);
+  const plTxt = state.plCurrent ? ` ${c.dim}│${c.reset} ${state.plCurrent}W` : '';
+  process.stdout.write(`\r${dot}${c.reset} ${status.toUpperCase().padEnd(7)} ${c.dim}│${c.reset} GPU ${best.util}% ${c.dim}│${c.reset} ${temp}°C${plTxt} ${c.dim}│ ${new Date().toLocaleTimeString()}${c.reset}   `);
 }
 
 // ── MAIN ────────────────────────────────────────────────
@@ -283,12 +407,23 @@ async function main() {
       gpu_model: gpu.found ? gpu.gpus[0].model : (gpu.detected || 'Unsupported'),
       gpu_vram_gb: gpu.found ? Math.max(...gpu.gpus.map(g=>g.vram_gb)) : 0,
       ram_gb: sys.ram_gb, cpu_cores: sys.cpu_cores, os: sys.os,
-      agent_version: '2.0'
+      agent_version: '2.2'
     }).catch(()=>{});
     process.exit(1);
   }
 
   ok(`${c.bold}Your machine qualifies!${c.reset}`);
+  log('');
+
+  // Thermal Guardian: learn this GPU's power envelope
+  const pl = readPowerLimits();
+  if (pl) {
+    state.plDefault = pl.def; state.plCurrent = pl.cur; state.plSupported = true;
+    info(`Thermal Guardian armed — power envelope ${pl.cur}W / default ${pl.def}W (floor ${Math.round(pl.def * MIN_PL_FRAC)}W)`);
+  } else {
+    state.plSupported = false;
+    info(`${c.yellow}Power-limit control not available on this GPU — Guardian falls back to pause-only protection.${c.reset}`);
+  }
   log('');
 
   // 4. Register (or reuse existing node)
