@@ -325,8 +325,15 @@ async function execCommand(cmd) {
         if (!IMAGES.includes(img)) { detail = `image not in agent whitelist (${IMAGES.join(',')})`; break; }
         if (!name) { detail = 'missing container name'; break; }
         smiTry(`docker rm -f ${name}`); // clean slate if leftover exists
-        ok = smiTry(`docker run -d --gpus all --restart unless-stopped -p ${port}:${port} --name ${name} ${img}`);
-        detail = ok ? `container ${name} deployed (${img}, port ${port})` : 'docker run failed — is Docker installed?';
+        try {
+          execSync(`docker run -d --gpus all --restart unless-stopped -p ${port}:11434 --name ${name} ${img}`,
+            { encoding: 'utf8', timeout: 60000, stdio: 'pipe' });
+          ok = true;
+          detail = `container ${name} deployed (${img}, host port ${port})`;
+        } catch (e) {
+          const msg = (e.stderr || e.message || '').toString().replace(/\s+/g,' ').slice(0, 160);
+          detail = `docker run failed: ${msg}`;
+        }
         break;
       }
       case 'stop_workload': {
@@ -404,7 +411,7 @@ async function heartbeat() {
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.4',
+    agent_ver: '2.4.1',
     thermal_state: { mode: state.mode, frac: state.frac, pl_default: state.plDefault, manual_hold: state.manualHold }
   }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
 
