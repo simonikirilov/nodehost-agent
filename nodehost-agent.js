@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NodeHost Agent v2.4
+ * NodeHost Agent v2.5
  * ───────────────────
  * One job: connect this machine to NodeHost.
  *
@@ -26,7 +26,9 @@ const { execSync } = require('child_process');
 // ── CONFIG ──────────────────────────────────────────────
 const API_URL = process.env.NODEHOST_API || 'https://nodehost-backend-production.up.railway.app';
 const USER_KEY = process.argv[2] || process.env.NODEHOST_KEY || null;
-const INTERVAL = 20 * 1000; // heartbeat every 20s — near-live monitoring
+const INTERVAL = 20 * 1000;       // calm heartbeat — near-live monitoring
+const COMBAT_INTERVAL = 5 * 1000; // combat mode: hot or paused → 4x faster
+const COMBAT_TEMP = 78;           // enter combat mode at this temperature
 
 // Minimum requirements
 const MIN_VRAM_GB = 10;
@@ -64,7 +66,7 @@ function err(msg) { console.log(`${c.red}✗${c.reset} ${msg}`); }
 function info(msg) { console.log(`${c.cyan}•${c.reset} ${msg}`); }
 function banner() {
   console.log('');
-  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.4${c.reset}`);
+  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.5${c.reset}`);
   console.log(`${c.dim}  ─────────────────────────${c.reset}`);
   console.log('');
 }
@@ -212,7 +214,7 @@ async function registerNode(gpu, sys) {
   throw new Error(res.body.error || `Registration failed (status ${res.status})`);
 }
 
-// ── THROTTLE CONTROL (v2.4: power limit OR clock cap) ───
+// ── THROTTLE CONTROL (v2.5: power limit OR clock cap) ───
 // Desktops usually allow power limits. Laptops usually lock them
 // but allow clock caps — same cooling effect, honest fallback chain:
 //   1. power limit (nvidia-smi -pl)      — preferred
@@ -374,9 +376,11 @@ async function thermalGuardian(temp) {
   state.hotStreak  = temp >= GUARD_START ? state.hotStreak + 1 : 0;
   state.coolStreak = temp <= GUARD_CLEAR ? state.coolStreak + 1 : 0;
 
-  // Hot for 60s (3 beats) → step DOWN ~13%
-  if (state.hotStreak >= 3 && state.frac > MIN_FRAC + 0.01) {
-    const r = applyThrottle(state.frac - 0.13);
+  // Hot 2 beats → step DOWN 13%; very hot (84°+) → double step immediately
+  const step = temp >= 84 ? 0.26 : 0.13;
+  const needStreak = temp >= 84 ? 1 : 2;
+  if (state.hotStreak >= needStreak && state.frac > MIN_FRAC + 0.01) {
+    const r = applyThrottle(state.frac - step);
     if (r) {
       state.hotStreak = 0;
       info(`${c.yellow}Guardian: ${temp}°C sustained — ${r}${c.reset}`);
@@ -411,7 +415,7 @@ async function heartbeat() {
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.4.1',
+    agent_ver: '2.5',
     thermal_state: { mode: state.mode, frac: state.frac, pl_default: state.plDefault, manual_hold: state.manualHold }
   }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
 
@@ -511,7 +515,14 @@ async function main() {
   log('');
 
   await heartbeat();
-  setInterval(heartbeat, INTERVAL);
+  // Adaptive loop: 20s calm, 5s in combat (hot machine or paused —
+  // exactly when fast command pickup and fast Guardian steps matter)
+  (function loop(){
+    heartbeat().catch(()=>{}).finally(() => {
+      const combat = state.lastTemp >= COMBAT_TEMP || state.paused;
+      setTimeout(loop, combat ? COMBAT_INTERVAL : INTERVAL);
+    });
+  })();
 }
 
 process.on('SIGINT', () => {
