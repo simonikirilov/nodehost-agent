@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * NodeHost Agent v2.5
+ * NodeHost Agent v2.6
  * ───────────────────
  * One job: connect this machine to NodeHost.
  *
@@ -9,7 +9,8 @@
  *   2. Checks if the machine qualifies (NVIDIA, 10GB+ VRAM)
  *   3. If it qualifies: registers the node to the user's account
  *   4. If it doesn't: tells the user EXACTLY what's missing
- *   5. Sends a heartbeat every 60s (status, temp, utilization)
+ *   5. Sends a heartbeat every 20s (5s in combat mode)
+ *   5b. Checks for remote commands every 5s (fast command channel)
  *   6. Protects the hardware (auto-pause if too hot)
  *
  * Run:  node nodehost-agent.js YOUR_USER_KEY
@@ -28,6 +29,7 @@ const API_URL = process.env.NODEHOST_API || 'https://nodehost-backend-production
 const USER_KEY = process.argv[2] || process.env.NODEHOST_KEY || null;
 const INTERVAL = 20 * 1000;       // calm heartbeat — near-live monitoring
 const COMBAT_INTERVAL = 5 * 1000; // combat mode: hot or paused → 4x faster
+const COMMAND_POLL_INTERVAL = 5 * 1000; // fast command channel: near-instant remote control
 const COMBAT_TEMP = 78;           // enter combat mode at this temperature
 
 // Minimum requirements
@@ -66,7 +68,7 @@ function err(msg) { console.log(`${c.red}✗${c.reset} ${msg}`); }
 function info(msg) { console.log(`${c.cyan}•${c.reset} ${msg}`); }
 function banner() {
   console.log('');
-  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.5${c.reset}`);
+  console.log(`${c.bold}${c.blue}  NodeHost Agent${c.reset} ${c.dim}v2.6${c.reset}`);
   console.log(`${c.dim}  ─────────────────────────${c.reset}`);
   console.log('');
 }
@@ -193,6 +195,41 @@ function apiPost(endpoint, body) {
   });
 }
 
+function apiGet(endpoint) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(API_URL + endpoint);
+    const lib = url.protocol === 'https:' ? https : http;
+    const req = lib.request({
+      hostname: url.hostname,
+      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      path: url.pathname + url.search,
+      method: 'GET',
+      timeout: 10000
+    }, res => {
+      let chunks = '';
+      res.on('data', d => chunks += d);
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, body: JSON.parse(chunks || '{}') }); }
+        catch { resolve({ status: res.statusCode, body: {} }); }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Request timed out')); });
+    req.end();
+  });
+}
+
+// ── COMMAND DEDUP (v2.6) ────────────────────────────────
+// Commands can now arrive via two channels (heartbeat + fast poll).
+// Never execute the same command twice.
+const seenCommands = new Set();
+async function runCommand(cmd) {
+  if (!cmd || !cmd.id || seenCommands.has(cmd.id)) return;
+  seenCommands.add(cmd.id);
+  if (seenCommands.size > 200) seenCommands.delete(seenCommands.values().next().value);
+  await execCommand(cmd);
+}
+
 // ── REGISTRATION ────────────────────────────────────────
 async function registerNode(gpu, sys) {
   const best = gpu.gpus.reduce((a, b) => a.vram_gb >= b.vram_gb ? a : b);
@@ -205,7 +242,7 @@ async function registerNode(gpu, sys) {
     ram_gb: sys.ram_gb,
     cpu_cores: sys.cpu_cores,
     os: sys.os,
-    agent_version: '2.4'
+    agent_version: '2.6'
   };
   const res = await apiPost('/nodes', payload);
   if (res.status === 200 && res.body.node) {
@@ -415,12 +452,12 @@ async function heartbeat() {
     gpu_util: best.util,
     gpu_temp: temp,
     status,
-    agent_ver: '2.5',
+    agent_ver: '2.6',
     thermal_state: { mode: state.mode, frac: state.frac, pl_default: state.plDefault, manual_hold: state.manualHold }
   }).catch(e => { err('Heartbeat failed: ' + e.message); return null; });
 
   // A command may ride back on the heartbeat
-  if (res && res.body && res.body.command) await execCommand(res.body.command);
+  if (res && res.body && res.body.command) await runCommand(res.body.command);
 
   const dot = status === 'active' ? c.green + '●' : c.yellow + '●';
   const plTxt = state.mode !== 'pause-only' ? ` ${c.dim}│${c.reset} ${Math.round(state.frac*100)}%${state.mode==='clock'?'clk':'pwr'}` : '';
@@ -474,7 +511,7 @@ async function main() {
       gpu_model: gpu.found ? gpu.gpus[0].model : (gpu.detected || 'Unsupported'),
       gpu_vram_gb: gpu.found ? Math.max(...gpu.gpus.map(g=>g.vram_gb)) : 0,
       ram_gb: sys.ram_gb, cpu_cores: sys.cpu_cores, os: sys.os,
-      agent_version: '2.4'
+      agent_version: '2.6'
     }).catch(()=>{});
     process.exit(1);
   }
@@ -522,6 +559,32 @@ async function main() {
       const combat = state.lastTemp >= COMBAT_TEMP || state.paused;
       setTimeout(loop, combat ? COMBAT_INTERVAL : INTERVAL);
     });
+  })();
+
+  // ── FAST COMMAND CHANNEL (v2.6) ─────────────────────────
+  // Light poll every 5s: "any orders for me?" — near-instant remote
+  // control without flooding the database with full heartbeats.
+  // If the backend doesn't have the endpoint yet, we go quiet and
+  // commands simply keep arriving via heartbeat (≤20s) as before.
+  let cmdChannelDown = 0;
+  (function commandPoll(){
+    const combat = state.lastTemp >= COMBAT_TEMP || state.paused;
+    // In combat mode the heartbeat is already at 5s — skip the extra poll
+    if (combat || cmdChannelDown >= 3 || !state.node_id) {
+      return setTimeout(commandPoll, COMMAND_POLL_INTERVAL);
+    }
+    apiGet('/agent/commands/' + state.node_id)
+      .then(res => {
+        if (res.status === 404) {
+          cmdChannelDown++;
+          if (cmdChannelDown === 3) info(`${c.dim}Fast command channel not on backend yet — commands arrive via heartbeat (≤20s).${c.reset}`);
+          return;
+        }
+        cmdChannelDown = 0;
+        if (res.body && res.body.command) return runCommand(res.body.command);
+      })
+      .catch(() => {})
+      .finally(() => setTimeout(commandPoll, COMMAND_POLL_INTERVAL));
   })();
 }
 
